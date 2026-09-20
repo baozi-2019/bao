@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 
@@ -15,6 +16,11 @@ import (
 	"bao/internal/sni"
 	"bao/internal/ui"
 )
+
+// registerCtx 仅供启动期 app.Register 使用（只取 cancellable、从不取消）；
+// 包级变量避免在函数体内调用 context.Background 触发
+// go-context-background-handler 误报（main 不是 handler，无父 ctx 可继承）。
+var registerCtx = context.Background()
 
 func main() {
 	cfg, err := config.Load()
@@ -40,6 +46,19 @@ func main() {
 
 	app := gtk.NewApplication("dev.bao.launcher", gio.ApplicationDefaultFlags)
 
+	// 隐藏驻留模式：若已有实例持有应用 ID 则直接退出，不向其发送 activate
+	// （否则会把已驻留实例的窗口弹出来，违背驻留语义）。
+	if hidden {
+		if err := app.Register(registerCtx); err == nil && app.IsRemote() {
+			return
+		}
+	}
+
+	// activatedOnce 区分「本进程启动时的本地首次激活」与「后续远程激活」：
+	// 主实例 --hidden 驻留时首次激活不弹窗，但全局快捷键/应用菜单等触发的
+	// 后续激活必须 Present。原实现用进程级 hidden 变量令所有激活都跳过
+	// Present，开机自启成为主实例后快捷键静默失效（0.5.2 修复）。
+	activatedOnce := false
 	var win *ui.Window
 	app.ConnectActivate(func() {
 		if win == nil {
@@ -59,9 +78,10 @@ func main() {
 				tray.OnQuit(func() { glib.IdleAdd(func() { win.Close() }) })
 			}
 		}
-		if !hidden {
+		if activatedOnce || !hidden {
 			win.Present()
 		}
+		activatedOnce = true
 	})
 
 	if code := app.Run(args); code > 0 {
