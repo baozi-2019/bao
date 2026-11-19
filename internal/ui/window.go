@@ -17,6 +17,7 @@ import (
 
 	"github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
+	"github.com/diamondburned/gotk4/pkg/gdkpixbuf/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
 
@@ -38,7 +39,10 @@ const (
 	// maxRecent 是「最近使用文件」置顶条数。
 	maxRecent = 5
 	// cacheMaxAge 是文件索引的保鲜时长，超时后窗口唤起时后台重建。
-	cacheMaxAge = 2 * time.Minute
+	// 重建是全量遍历（22 万条约 1s）且新旧索引短暂双份驻留、Go 堆涨后
+	// 不主动归还操作系统，保鲜过短会推高稳态内存与 CPU；超时期间仍有
+	// 实时遍历兜底，15 分钟在新鲜度与驻留开销间取衡。
+	cacheMaxAge = 15 * time.Minute
 )
 
 // itemKind 标识结果列表中一条结果的类型。
@@ -370,6 +374,8 @@ type Window struct {
 	aboutDlg    *gtk.Window     // 当前关于对话框（非 nil 时置顶而不是新开）
 
 	items      []item
+	rows       []rowWidgets // 当前挂载的结果行，与 items 一一对应
+	freeRows   []rowWidgets // 空闲行池：已从列表移出、控件存活待复用（行永不销毁）
 	debounce   *time.Timer
 	generation uint64
 	cancel     context.CancelFunc
@@ -863,16 +869,13 @@ func (w *Window) runSearch(ctx context.Context, query string, gen uint64, mode f
 	glib.IdleAdd(func() { w.appendItems(gen, files) })
 }
 
-// applyItems 用新结果整体重建结果列表（主线程）。
+// applyItems 用新结果整体更新结果列表（主线程）。
 func (w *Window) applyItems(gen uint64, items []item) {
 	if gen != w.generation {
 		return
 	}
 	w.items = items
-	w.list.RemoveAll()
-	for _, it := range items {
-		w.list.Append(w.newRow(it))
-	}
+	w.syncRows()
 	if len(items) > 0 {
 		w.list.SelectRow(w.list.RowAtIndex(0))
 	}
@@ -884,36 +887,64 @@ func (w *Window) appendItems(gen uint64, files []search.Result) {
 		return
 	}
 	for _, f := range files {
-		it := item{
+		w.items = append(w.items, item{
 			kind:     kindFile,
 			title:    f.Name,
 			subtitle: f.Path,
 			icon:     "text-x-generic-symbolic",
 			value:    f.Path,
+		})
+	}
+	w.syncRows()
+}
+
+// syncRows 把结果列表与 w.items 对齐：行数不足先从空闲池取回挂载（不够再新建），
+// 多余的从尾部移入空闲池；已挂载的行只就地更新内容。行控件一旦创建永不销毁：
+// gotk4 下被移除列表的 widget 内存不保证释放，全量销毁重建在高频击键下会持续
+// 累积（实测约 11KB/行，0.6.0 前内存膨胀到 GB 级的根因）；池自然封顶在结果上限。
+func (w *Window) syncRows() {
+	n := len(w.items)
+	for len(w.rows) < n {
+		var rw rowWidgets
+		if k := len(w.freeRows); k > 0 {
+			rw = w.freeRows[k-1]
+			w.freeRows = w.freeRows[:k-1]
+		} else {
+			rw = w.newRow()
 		}
-		w.items = append(w.items, it)
-		w.list.Append(w.newRow(it))
+		w.rows = append(w.rows, rw)
+		w.list.Append(rw.row)
+	}
+	for len(w.rows) > n {
+		last := len(w.rows) - 1
+		w.list.Remove(w.rows[last].row)
+		w.freeRows = append(w.freeRows, w.rows[last])
+		w.rows = w.rows[:last]
+	}
+	for i := range w.rows {
+		w.rows[i].update(w.items[i])
 	}
 }
 
-// newRow 构造一行结果：图标 + 主标题 + 副标题。
-func (w *Window) newRow(it item) *gtk.ListBoxRow {
+// rowWidgets 是一行结果的可复用控件集合：内容变化时只更新文本与图标，
+// 控件本体跨查询存活、循环复用。
+type rowWidgets struct {
+	row      *gtk.ListBoxRow
+	icon     *gtk.Image
+	title    *gtk.Label
+	subtitle *gtk.Label
+	lastIcon string // 上次设置的图标标识（iconID），相同则跳过重设
+}
+
+// newRow 创建一条空白结果行：一次性属性（布局、字号类、省略模式）在此设置，
+// 内容由 update 填充。
+func (w *Window) newRow() rowWidgets {
 	row := gtk.NewListBoxRow()
 	row.SetActivatable(true)
 
 	box := gtk.NewBox(gtk.OrientationHorizontal, 12)
 
-	// Icon 字段可能是图标名，也可能是绝对路径（如微信、腾讯会议的 .desktop），
-	// 绝对路径且文件存在时按文件加载，否则按图标名解析（含缺省占位）。
-	var icon *gtk.Image
-	if strings.HasPrefix(it.icon, "/") {
-		if _, err := os.Stat(it.icon); err == nil {
-			icon = gtk.NewImageFromFile(it.icon)
-		}
-	}
-	if icon == nil {
-		icon = gtk.NewImageFromIconName(it.icon)
-	}
+	icon := gtk.NewImageFromIconName("text-x-generic-symbolic")
 	icon.SetIconSize(gtk.IconSizeLarge)
 	icon.SetPixelSize(32)
 	icon.SetVAlign(gtk.AlignCenter)
@@ -923,25 +954,82 @@ func (w *Window) newRow(it item) *gtk.ListBoxRow {
 	labels.SetHExpand(true)
 	labels.SetVAlign(gtk.AlignCenter)
 
-	title := gtk.NewLabel(it.title)
+	title := gtk.NewLabel("")
 	title.SetXAlign(0)
 	title.SetEllipsize(pango.EllipsizeEnd)
 	title.SetMaxWidthChars(64)
 	title.AddCSSClass("spot-title")
 	labels.Append(title)
 
-	if it.subtitle != "" {
-		subtitle := gtk.NewLabel(it.subtitle)
-		subtitle.SetXAlign(0)
-		subtitle.SetEllipsize(pango.EllipsizeEnd)
-		subtitle.SetMaxWidthChars(64)
-		subtitle.AddCSSClass("spot-subtitle")
-		labels.Append(subtitle)
-	}
+	subtitle := gtk.NewLabel("")
+	subtitle.SetXAlign(0)
+	subtitle.SetEllipsize(pango.EllipsizeEnd)
+	subtitle.SetMaxWidthChars(64)
+	subtitle.AddCSSClass("spot-subtitle")
+	subtitle.SetVisible(false)
+	labels.Append(subtitle)
 
 	box.Append(labels)
 	row.SetChild(box)
-	return row
+	return rowWidgets{row: row, icon: icon, title: title, subtitle: subtitle}
+}
+
+// update 就地更新一行内容；图标未变化时跳过重设，避免重复的图标解析与纹理创建。
+func (rw *rowWidgets) update(it item) {
+	rw.title.SetText(it.title)
+	if it.subtitle == "" {
+		rw.subtitle.SetVisible(false)
+	} else {
+		rw.subtitle.SetText(it.subtitle)
+		rw.subtitle.SetVisible(true)
+	}
+	if id := iconID(it.icon); id != rw.lastIcon {
+		rw.setIcon(it.icon)
+		rw.lastIcon = id
+	}
+}
+
+// iconID 生成图标的去重标识：绝对路径与图标名分属两个命名空间，加前缀区分。
+func iconID(icon string) string {
+	if strings.HasPrefix(icon, "/") {
+		return "f:" + icon
+	}
+	return "n:" + icon
+}
+
+// setIcon 设置行图标：绝对路径优先走 pixbuf 缓存（32px 一次解码），不存在或
+// 解码失败回退按图标名解析（newAppItem 已保证应用图标名非空，文件行恒为占位图标名）。
+func (rw *rowWidgets) setIcon(icon string) {
+	if strings.HasPrefix(icon, "/") {
+		if pb := fileIconPixbuf(icon); pb != nil {
+			rw.icon.SetFromPixbuf(pb)
+			return
+		}
+	}
+	rw.icon.SetFromIconName(icon)
+}
+
+// fileIconCache 缓存绝对路径图标的 32px pixbuf：应用图标数量有限（几十个），
+// 不设上限；不存在或解码失败的路径缓存 nil，避免反复重试磁盘与解码。
+var fileIconCache = struct {
+	sync.Mutex
+	m map[string]*gdkpixbuf.Pixbuf
+}{m: map[string]*gdkpixbuf.Pixbuf{}}
+
+// fileIconPixbuf 返回路径图标的 32px pixbuf（带缓存，解码时直接缩放，不做
+// 全尺寸解码）；路径不可用返回 nil。
+func fileIconPixbuf(path string) *gdkpixbuf.Pixbuf {
+	fileIconCache.Lock()
+	defer fileIconCache.Unlock()
+	if pb, ok := fileIconCache.m[path]; ok {
+		return pb
+	}
+	var pb *gdkpixbuf.Pixbuf
+	if _, err := os.Stat(path); err == nil {
+		pb, _ = gdkpixbuf.NewPixbufFromFileAtSize(path, 32, 32)
+	}
+	fileIconCache.m[path] = pb
+	return pb
 }
 
 // updateRowHeader 是结果列表的 header func：分组首行显示「应用程序」「文件」
