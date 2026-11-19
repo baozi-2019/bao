@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -376,6 +377,7 @@ type Window struct {
 	items      []item
 	rows       []rowWidgets // 当前挂载的结果行，与 items 一一对应
 	freeRows   []rowWidgets // 空闲行池：已从列表移出、控件存活待复用（行永不销毁）
+	rowHeader  map[*gtk.ListBoxRow]*gtk.Label // 挂载行 → 其分组小标题标签（header func 复用）
 	debounce   *time.Timer
 	generation uint64
 	cancel     context.CancelFunc
@@ -388,7 +390,11 @@ type Window struct {
 // NewWindow 创建主窗口并装配控件。
 // cfg 为当前生效配置（不可为 nil），appList 为 apps.Scan() 的结果。
 func NewWindow(app *gtk.Application, cfg *config.Config, appList []apps.App) *Window {
-	w := &Window{cfg: cfg, listApps: appList}
+	w := &Window{
+		cfg:       cfg,
+		listApps:  appList,
+		rowHeader: make(map[*gtk.ListBoxRow]*gtk.Label),
+	}
 
 	window := gtk.NewApplicationWindow(app)
 	window.SetTitle("bao")
@@ -913,11 +919,13 @@ func (w *Window) syncRows() {
 			rw = w.newRow()
 		}
 		w.rows = append(w.rows, rw)
+		w.rowHeader[rw.row] = rw.header
 		w.list.Append(rw.row)
 	}
 	for len(w.rows) > n {
 		last := len(w.rows) - 1
 		w.list.Remove(w.rows[last].row)
+		delete(w.rowHeader, w.rows[last].row)
 		w.freeRows = append(w.freeRows, w.rows[last])
 		w.rows = w.rows[:last]
 	}
@@ -927,12 +935,15 @@ func (w *Window) syncRows() {
 }
 
 // rowWidgets 是一行结果的可复用控件集合：内容变化时只更新文本与图标，
-// 控件本体跨查询存活、循环复用。
+// 控件本体跨查询存活、循环复用。header 是该行的分组小标题标签（创建一次，
+// 经 rowHeader 索引供 header func 复用——row.Header() 返回的包装器不保证
+// 还是原 *gtk.Label，断言失败会退化为每次回调重建标签）。
 type rowWidgets struct {
 	row      *gtk.ListBoxRow
 	icon     *gtk.Image
 	title    *gtk.Label
 	subtitle *gtk.Label
+	header   *gtk.Label
 	lastIcon string // 上次设置的图标标识（iconID），相同则跳过重设
 }
 
@@ -971,7 +982,14 @@ func (w *Window) newRow() rowWidgets {
 
 	box.Append(labels)
 	row.SetChild(box)
-	return rowWidgets{row: row, icon: icon, title: title, subtitle: subtitle}
+
+	header := gtk.NewLabel("")
+	header.SetXAlign(0)
+	header.SetSensitive(false) // 非交互：不可点、不进入选中
+	header.AddCSSClass("spot-section-header")
+	header.SetVisible(false)
+	row.SetHeader(header)
+	return rowWidgets{row: row, icon: icon, title: title, subtitle: subtitle, header: header}
 }
 
 // update 就地更新一行内容；图标未变化时跳过重设，避免重复的图标解析与纹理创建。
@@ -1002,7 +1020,7 @@ func iconID(icon string) string {
 func (rw *rowWidgets) setIcon(icon string) {
 	if strings.HasPrefix(icon, "/") {
 		if pb := fileIconPixbuf(icon); pb != nil {
-			rw.icon.SetFromPixbuf(pb)
+			rw.icon.SetFromPaintable(gdk.NewTextureForPixbuf(pb))
 			return
 		}
 	}
@@ -1033,27 +1051,26 @@ func fileIconPixbuf(path string) *gdkpixbuf.Pixbuf {
 }
 
 // updateRowHeader 是结果列表的 header func：分组首行显示「应用程序」「文件」
-// 小标题，其余行隐藏；空分组没有行也就不会出现标题。GTK 会对同一 row 反复
-// 调用此回调，因此必须复用 row 上已有的 header widget（row.Header()），
-// 只切换 Visible 与文字，不重复创建。header 依附在 row 上但不是 ListBoxRow，
-// 不参与选中、键盘导航与激活，行号索引与 w.items 一一对应。
+// 小标题，其余行隐藏；空分组没有行也就不会出现标题。header 标签在 newRow
+// 创建一次，经 w.rowHeader 按挂载行索引取回复用（row.Header() 的返回包装器
+// 不保证保留原 Go 类型，断言式复用会退化为每次回调重建标签），这里只切换
+// 文字与 Visible、零分配。header 依附在 row 上但不是 ListBoxRow，不参与选中、
+// 键盘导航与激活，行号索引与 w.items 一一对应。
 func (w *Window) updateRowHeader(row, before *gtk.ListBoxRow) {
-	hide := func() {
-		if h := row.Header(); h != nil {
-			if hv, ok := h.(interface{ SetVisible(bool) }); ok {
-				hv.SetVisible(false)
-			}
-		}
+	header := w.rowHeader[row]
+	if header == nil {
+		debugHeaderCreates.Add(1)
+		return // 未挂载行（同步间隙被移出）：无标签可更新
 	}
-	// 防御：列表重建期间 w.items 已替换而旧行尚未删完，索引可能越界。
+	// 防御：列表同步期间 w.items 已替换而旧行尚未删完，索引可能越界。
 	idx := row.Index()
 	if idx < 0 || idx >= len(w.items) {
-		hide()
+		header.SetVisible(false)
 		return
 	}
 	title := sectionTitle(w.items[idx])
 	if title == "" {
-		hide() // 计算结果行：无小标题
+		header.SetVisible(false) // 计算结果行：无小标题
 		return
 	}
 	show := true
@@ -1064,20 +1081,21 @@ func (w *Window) updateRowHeader(row, before *gtk.ListBoxRow) {
 			sectionOfItem(w.items[bi]) != sectionOfItem(w.items[idx])
 	}
 	if !show {
-		hide()
+		header.SetVisible(false)
 		return
-	}
-	header, ok := row.Header().(*gtk.Label)
-	if !ok {
-		header = gtk.NewLabel("")
-		header.SetXAlign(0)
-		header.SetSensitive(false) // 非交互：不可点、不进入选中
-		header.AddCSSClass("spot-section-header")
-		row.SetHeader(header)
 	}
 	header.SetText(title)
 	header.SetVisible(true)
 }
+
+// —— 临时调试脚手架（内存排查用，定位后移除）——
+
+// debugHeaderCreates 统计 header func 中未命中复用索引的异常次数
+//（挂载行必有标签，正常应为 0；diag 日志采样输出）。
+var debugHeaderCreates atomic.Int64
+
+// DebugHeaderCreates 返回 header 复用异常计数（diag 日志用）。
+func DebugHeaderCreates() int64 { return debugHeaderCreates.Load() }
 
 // onKeyPressed 处理全局按键：回车执行、Esc 分层隐藏、Ctrl+Q 退出、上下移动选中。
 func (w *Window) onKeyPressed(keyval, keycode uint, state gdk.ModifierType) bool {

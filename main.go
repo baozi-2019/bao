@@ -12,7 +12,9 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
 	"bao/internal/apps"
+	"bao/internal/build"
 	"bao/internal/config"
+	"bao/internal/diag"
 	"bao/internal/sni"
 	"bao/internal/ui"
 )
@@ -28,6 +30,10 @@ func main() {
 		log.Println("配置加载失败，回退到默认配置:", err)
 		cfg = &config.Config{ExcludedDirs: config.DefaultExcluded()}
 	}
+
+	// 内存自诊断（排查期临时设施）：周期采样写状态日志 + 本机 pprof。
+	diag.SetVersion(build.Version)
+	diag.Start()
 
 	// 启动时一次性扫描应用目录载入内存（契约：启动时载入）。
 	appList := apps.Scan()
