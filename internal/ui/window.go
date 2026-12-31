@@ -44,6 +44,10 @@ const (
 	// 不主动归还操作系统，保鲜过短会推高稳态内存与 CPU；超时期间仍有
 	// 实时遍历兜底，15 分钟在新鲜度与驻留开销间取衡。
 	cacheMaxAge = 15 * time.Minute
+	// watchSafetyAge 是监听健康时的兜底重建周期：inotify 已增量维护索引，
+	// 兜底重建只为覆盖监听不到的部分（网络挂载、watch 超限的目录）与极端丢事件，
+	// 因此从 15 分钟放宽到 1 小时，减少全量重建的内存与 CPU 峰值。
+	watchSafetyAge = 1 * time.Hour
 )
 
 // itemKind 标识结果列表中一条结果的类型。
@@ -367,9 +371,12 @@ type Window struct {
 	filterRows     []*gtk.ListBoxRow // 候选行，顺序与 filterKeywords 对齐
 	filterPopShown bool              // 下拉弹出状态由代码自行维护（SetAutohide(false)）
 
-	mu       sync.RWMutex // 保护 cfg 指针（设置保存后整体替换）
-	cfg      *config.Config
-	listApps []apps.App // 启动时扫描的应用列表（只读）
+	mu  sync.RWMutex // 保护 cfg 指针（设置保存后整体替换）
+	cfg *config.Config
+
+	appsMu   sync.RWMutex // 保护 listApps 与 appsScan（后台重扫与后台搜索并发）
+	listApps []apps.App   // 应用列表；每次唤起后台重扫后整体替换（不再只读）
+	appsScan bool         // 应用重扫进行中（防止重复触发）
 
 	settingsDlg *SettingsWindow // 当前设置对话框（非 nil 时置顶而不是新开）
 	aboutDlg    *gtk.Window     // 当前关于对话框（非 nil 时置顶而不是新开）
@@ -382,9 +389,11 @@ type Window struct {
 	generation uint64
 	cancel     context.CancelFunc
 
-	cacheMu    sync.Mutex    // 保护下面的缓存字段；持锁期间只允许再取 w.mu（顺序 cacheMu→w.mu）
-	cache      *search.Cache // 文件索引；nil = 未就绪或已失效
-	cacheBuild bool          // 索引构建进行中（防止重复触发）
+	cacheMu    sync.Mutex      // 保护下面的缓存字段；持锁期间只允许再取 w.mu（顺序 cacheMu→w.mu）
+	cache      *search.Cache   // 文件索引；nil = 未就绪或已失效
+	cacheBuild bool            // 索引构建进行中（防止重复触发）
+	watcher    *search.Watcher // 增量监听器；nil = 未启动或已降级
+	closed     bool            // Close 之后不再启动监听器
 }
 
 // NewWindow 创建主窗口并装配控件。
@@ -526,9 +535,11 @@ func NewWindow(app *gtk.Application, cfg *config.Config, appList []apps.App) *Wi
 	return w
 }
 
-// Present 显示窗口、聚焦搜索框并选中已有输入；顺带按需预热文件索引
-// （无缓存、超时或排除配置变更时后台重建，重复调用为空操作）。
+// Present 显示窗口、聚焦搜索框并选中已有输入；顺带后台重扫已安装应用
+// （安装/卸载后无需重启即可搜到）并按需预热文件索引（无缓存、超期、监听溢出
+// 或排除配置变更时后台重建，重复调用为空操作）。
 func (w *Window) Present() {
+	w.maybeRescanApps()
 	w.maybeWarmCache()
 	w.win.Present()
 	w.entry.GrabFocus()
@@ -549,6 +560,16 @@ func (w *Window) Toggle() {
 
 // Close 退出程序（托盘「退出」菜单与 Ctrl+Q 共用；最后一个窗口关闭后应用退出）。
 func (w *Window) Close() {
+	// 先停增量监听（幂等）：窗口销毁后事件循环不应继续写索引。
+	w.cacheMu.Lock()
+	w.closed = true
+	wtr := w.watcher
+	w.watcher = nil
+	w.cacheMu.Unlock()
+	if wtr != nil {
+		wtr.Close()
+	}
+
 	// 关于弹窗与隐藏态下打开的设置窗都是独立窗口（非 transient），
 	// 不随主窗口关闭，需一并销毁，否则残留窗口会阻止进程退出。
 	if w.aboutDlg != nil {
@@ -637,7 +658,62 @@ func (w *Window) currentConfig() *config.Config {
 	return w.cfg
 }
 
-// maybeWarmCache 按需触发文件索引后台构建：缓存缺失、超过保鲜时长或排除配置
+// maybeRescanApps 在窗口唤起时后台重扫已安装应用：安装/卸载应用后无需重启 bao
+// 即可搜到（此前只在进程启动时扫描一次）。扫描约 150 个 .desktop、毫秒级，
+// 重扫进行中重复调用为空操作。
+func (w *Window) maybeRescanApps() {
+	w.appsMu.Lock()
+	if w.appsScan {
+		w.appsMu.Unlock()
+		return
+	}
+	w.appsScan = true
+	w.appsMu.Unlock()
+
+	go func() {
+		w.finishAppScan(apps.Scan())
+	}()
+}
+
+// finishAppScan 换入重扫结果；仅当列表真的变化时才回主线程重搜当前输入，
+// 避免每次唤起都产生一次无谓刷新。
+func (w *Window) finishAppScan(list []apps.App) {
+	w.appsMu.Lock()
+	w.appsScan = false
+	changed := !sameApps(w.listApps, list)
+	if changed {
+		w.listApps = list
+	}
+	w.appsMu.Unlock()
+
+	if changed {
+		glib.IdleAdd(w.restartSearch)
+	}
+}
+
+// snapshotApps 返回当前应用列表（切片头拷贝；换入后的底层数组不再修改）。
+func (w *Window) snapshotApps() []apps.App {
+	w.appsMu.RLock()
+	defer w.appsMu.RUnlock()
+	return w.listApps
+}
+
+// sameApps 报告两份应用列表是否等价（ID/名称/注释/NoDisplay 全同）。
+// Scan 的遍历顺序确定，逐项比较即可。
+func sameApps(a, b []apps.App) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Name != b[i].Name ||
+			a[i].Comment != b[i].Comment || a[i].NoDisplay != b[i].NoDisplay {
+			return false
+		}
+	}
+	return true
+}
+
+// maybeWarmCache 按需触发文件索引后台构建：缓存缺失、超期、监听溢出或排除配置
 // 快照不一致时重建，构建期间重复调用为空操作。窗口每次唤起（Present）时调用。
 func (w *Window) maybeWarmCache() {
 	w.cacheMu.Lock()
@@ -645,8 +721,7 @@ func (w *Window) maybeWarmCache() {
 		w.cacheMu.Unlock()
 		return
 	}
-	c := w.cache
-	if c != nil && c.Age() < cacheMaxAge && c.MatchesConfig(w.currentConfig().AllExcluded()) {
+	if w.cache != nil && w.cacheFreshLocked(w.cache) {
 		w.cacheMu.Unlock()
 		return
 	}
@@ -657,26 +732,86 @@ func (w *Window) maybeWarmCache() {
 		cfg := w.currentConfig()
 		home, err := os.UserHomeDir()
 		if err != nil {
-			w.finishCacheBuild(nil)
+			w.finishCacheBuild(nil, nil)
 			return
 		}
-		entries := search.Build(context.Background(), home, cfg.IsExcluded)
-		w.finishCacheBuild(search.NewCache(entries, cfg.AllExcluded()))
+		// 先建监听器再遍历：遍历期间逐目录建立 inotify 监听，遍历期产生的新增
+		// 事件不会丢，无需构建完成后再补一次全量扫描。
+		wtr, werr := search.NewWatcher(cfg.IsExcluded)
+		if werr != nil {
+			log.Println("inotify 初始化失败，文件索引退回定时保鲜:", werr)
+			entries := search.Build(context.Background(), home, cfg.IsExcluded)
+			w.finishCacheBuild(search.NewCache(entries, cfg.AllExcluded()), nil)
+			return
+		}
+		entries := search.BuildWatched(context.Background(), home, cfg.IsExcluded, wtr.Watch)
+		w.finishCacheBuild(search.NewCache(entries, cfg.AllExcluded()), wtr)
 	}()
 }
 
-// finishCacheBuild 在索引构建完成后换入缓存；配置在构建期间被修改的快照直接作废。
-func (w *Window) finishCacheBuild(c *search.Cache) {
+// cacheFreshLocked 判定索引是否仍可直接服务（调用方持 cacheMu）。
+func (w *Window) cacheFreshLocked(c *search.Cache) bool {
+	if !c.MatchesConfig(w.currentConfig().AllExcluded()) {
+		return false
+	}
+	if w.watcher != nil && w.watcher.Stale() {
+		return false // 事件队列溢出：丢过事件，需全量重建
+	}
+	maxAge := cacheMaxAge
+	if w.watcher != nil && w.watcher.Healthy() {
+		maxAge = watchSafetyAge // inotify 已增量维护，兜底周期放宽
+	}
+	return c.Age() < maxAge
+}
+
+// finishCacheBuild 在索引构建完成后换入缓存与监听器；配置在构建期间被修改的
+// 快照直接作废（连同监听器一起丢弃）。
+func (w *Window) finishCacheBuild(c *search.Cache, wtr *search.Watcher) {
 	w.cacheMu.Lock()
-	defer w.cacheMu.Unlock()
 	w.cacheBuild = false
-	if c != nil && c.MatchesConfig(w.currentConfig().AllExcluded()) {
+	keep := c != nil && c.MatchesConfig(w.currentConfig().AllExcluded())
+	old := w.watcher
+	w.watcher = nil
+	closed := w.closed
+	if keep {
 		w.cache = c
+		if wtr != nil && !closed {
+			w.watcher = wtr
+		}
+	}
+	w.cacheMu.Unlock()
+
+	if old != nil {
+		old.Close()
+	}
+	if wtr == nil {
+		return
+	}
+	if !keep || closed {
+		wtr.Close()
+		return
+	}
+	wtr.Start(c)
+	// Close 可能刚好发生在解锁与 Start 之间：此时监听器已无人持有，需立即关闭。
+	w.cacheMu.Lock()
+	orphan := w.closed || w.watcher != wtr
+	w.cacheMu.Unlock()
+	if orphan {
+		wtr.Close()
+		return
+	}
+	switch {
+	case !wtr.Healthy():
+		log.Println("inotify 监听降级（watch/实例上限耗尽），文件索引退回 15 分钟保鲜")
+	case wtr.Uncovered() > 0:
+		log.Printf("inotify 监听有 %d 个目录未覆盖（文件系统不支持），由兜底重建刷新", wtr.Uncovered())
 	}
 }
 
-// currentFileCache 返回可直接服务的索引缓存；未就绪、超时或与当前排除配置
-// 不一致时返回 nil（调用方回退到实时遍历，maybeWarmCache 会择机重建）。
+// currentFileCache 返回可直接服务的索引缓存；未就绪或与当前排除配置不一致时
+// 返回 nil（调用方回退到实时遍历，maybeWarmCache 会择机重建）。
+// 超期不再返回 nil：重建期间继续用旧索引，避免回退到「遍历序前 limit 个」的
+// 劣质结果（新文件由 inotify 增量补入）。
 func (w *Window) currentFileCache() *search.Cache {
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
@@ -684,7 +819,7 @@ func (w *Window) currentFileCache() *search.Cache {
 	if c == nil {
 		return nil
 	}
-	if c.Age() >= cacheMaxAge || !c.MatchesConfig(w.currentConfig().AllExcluded()) {
+	if !c.MatchesConfig(w.currentConfig().AllExcluded()) {
 		return nil
 	}
 	return c
@@ -696,12 +831,18 @@ func (w *Window) onConfigSaved(cfg *config.Config) {
 	w.cfg = cfg
 	w.mu.Unlock()
 
-	// 排除配置已变更：旧索引快照作废，Present 时按需重建。
+	// 排除配置已变更：旧索引快照作废，Present 时按需重建（重建后监听器随之重建）。
 	w.cacheMu.Lock()
 	w.cache = nil
 	w.cacheMu.Unlock()
 	w.maybeWarmCache()
 
+	w.restartSearch()
+}
+
+// restartSearch 立即按当前输入重搜（主线程）：递增 generation、取消上一轮搜索
+// 并启动新一轮。配置保存、应用列表换入等场景共用。
+func (w *Window) restartSearch() {
 	mode, query, _, _, doRewrite := resolveFilter(w.committed, w.entry.Text())
 	if doRewrite {
 		w.committed = mode
@@ -832,7 +973,7 @@ func (w *Window) runSearch(ctx context.Context, query string, gen uint64, mode f
 			}
 		}
 		if mode == filterAll || mode == filterApps {
-			for _, a := range apps.Search(w.listApps, query, maxApps) {
+			for _, a := range apps.Search(w.snapshotApps(), query, maxApps) {
 				items = append(items, newAppItem(a))
 			}
 		}

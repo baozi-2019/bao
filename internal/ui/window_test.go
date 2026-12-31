@@ -1,6 +1,10 @@
 package ui
 
-import "testing"
+import (
+	"testing"
+
+	"bao/internal/apps"
+)
 
 // TestResolveFilter 覆盖过滤状态机解析：两入口提交、空查询停留、模式内
 // partial 不弹、关键字后多空格/tab、大小写、Esc 前置条件见 TestEscActionFor。
@@ -92,5 +96,56 @@ func TestEscActionFor(t *testing.T) {
 					c.popShown, c.text, c.committed, got, c.want)
 			}
 		})
+	}
+}
+
+// TestSameApps 覆盖应用列表变化判定：重扫后是否需要重搜当前输入。
+func TestSameApps(t *testing.T) {
+	base := []apps.App{
+		{ID: "/a.desktop", Name: "A", Comment: "c1"},
+		{ID: "/b.desktop", Name: "B", NoDisplay: true},
+	}
+	cases := []struct {
+		name  string
+		other []apps.App
+		want  bool
+	}{
+		{"完全相同", []apps.App{
+			{ID: "/a.desktop", Name: "A", Comment: "c1"},
+			{ID: "/b.desktop", Name: "B", NoDisplay: true},
+		}, true},
+		{"新增应用", []apps.App{
+			{ID: "/a.desktop", Name: "A", Comment: "c1"},
+			{ID: "/b.desktop", Name: "B", NoDisplay: true},
+			{ID: "/c.desktop", Name: "C"},
+		}, false},
+		{"卸载应用", base[:1], false},
+		{"名称变更", []apps.App{
+			{ID: "/a.desktop", Name: "A2", Comment: "c1"},
+			{ID: "/b.desktop", Name: "B", NoDisplay: true},
+		}, false},
+		{"注释变更", []apps.App{
+			{ID: "/a.desktop", Name: "A", Comment: "c2"},
+			{ID: "/b.desktop", Name: "B", NoDisplay: true},
+		}, false},
+		{"NoDisplay 变更", []apps.App{
+			{ID: "/a.desktop", Name: "A", Comment: "c1"},
+			{ID: "/b.desktop", Name: "B"},
+		}, false},
+		{"顺序变化", []apps.App{
+			{ID: "/b.desktop", Name: "B", NoDisplay: true},
+			{ID: "/a.desktop", Name: "A", Comment: "c1"},
+		}, false},
+		{"空与非空", nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := sameApps(base, c.other); got != c.want {
+				t.Fatalf("sameApps = %v，期望 %v", got, c.want)
+			}
+		})
+	}
+	if !sameApps(nil, nil) {
+		t.Error("两个空列表应等价")
 	}
 }

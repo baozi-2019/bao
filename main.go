@@ -35,7 +35,8 @@ func main() {
 	diag.SetVersion(build.Version)
 	diag.Start()
 
-	// 启动时一次性扫描应用目录载入内存（契约：启动时载入）。
+	// 启动时扫描应用目录载入内存作为首份列表；此后窗口每次唤起都会在后台
+	// 重扫并整体替换（安装/卸载应用后无需重启 bao）。
 	appList := apps.Scan()
 
 	// 解析自有参数：--hidden 只驻留不弹窗（开机自启用），

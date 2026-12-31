@@ -78,10 +78,21 @@ func Scan() []App {
 	return apps
 }
 
-// Search 在 list 中按 Name/Comment 做模糊匹配，返回至多 limit 个按得分降序的应用。
+// 命中层级：名称命中整体排在仅注释命中之前。
+const (
+	tierName    = 0 // 名称命中
+	tierComment = 1 // 仅注释（描述）命中
+)
+
+// shapeLoose 与 fuzzy.Detail.Rank 的「其他」一致，供空查询（不比对形态）占位。
+const shapeLoose = 2
+
+// Search 在 list 中按 Name/Comment 做模糊匹配，返回至多 limit 个应用：
+// 名称命中的应用整体排在只靠注释命中的之前，同层内按得分降序；
+// 名称命中需通过 fuzzy.Detail.Accept 质量门槛，注释命中只认连续子串。
 // NoDisplay 应用仅在没有任何普通结果时作为兜底返回。
 // Scan 解析出的应用带预计算字段，单次查询只构建一次 Matcher 并走零分配快速路径；
-// 手工构造（预计算字段为零值）的实例逐条退化为 fuzzy.Match，行为与旧实现一致。
+// 手工构造（预计算字段为零值）的实例逐条退化为 fuzzy.MatchDetail，两条路径判定一致。
 func Search(list []App, query string, limit int) []App {
 	if limit <= 0 {
 		return nil
@@ -91,51 +102,76 @@ func Search(list []App, query string, limit int) []App {
 	qmask := m.Mask()
 	var normal, hidden []scoredApp
 	for _, a := range list {
-		score, ok := a.match(m, qlen, qmask, query)
+		tier, shape, score, ok := a.match(m, qlen, qmask, query)
 		if !ok {
 			continue
 		}
+		s := scoredApp{app: a, score: score, tier: tier, shape: shape}
 		if a.NoDisplay {
-			hidden = append(hidden, scoredApp{a, score})
+			hidden = append(hidden, s)
 		} else {
-			normal = append(normal, scoredApp{a, score})
+			normal = append(normal, s)
 		}
 	}
-	byScore := func(x, y scoredApp) int { return cmp.Compare(y.score, x.score) }
-	slices.SortStableFunc(normal, byScore)
+	// 排序：层级（名称优先）→ 形态（连续子串 > 缩写 > 其他）→ 得分降序。
+	byRank := func(x, y scoredApp) int {
+		if c := cmp.Compare(x.tier, y.tier); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.shape, y.shape); c != 0 {
+			return c
+		}
+		return cmp.Compare(y.score, x.score)
+	}
+	slices.SortStableFunc(normal, byRank)
 	if len(normal) > 0 {
 		return take(normal, limit)
 	}
-	slices.SortStableFunc(hidden, byScore)
+	slices.SortStableFunc(hidden, byRank)
 	return take(hidden, limit)
 }
 
-// match 返回 Name/Comment 模糊匹配的较高得分。预计算字段就绪时走长度 + 字符位图
-// 预筛与 MatchLower 打分（与 search.Cache 同一套语义，parity 由
-// fuzzy.TestMatcherParityWithMatch 保证）；lowerName 为零值（手工构造）时
-// 退化为 fuzzy.Match。
-func (a App) match(m fuzzy.Matcher, qlen int, qmask uint64, query string) (int, bool) {
+// match 返回命中的层级、形态优先级、得分与是否命中。
+// 名称命中需通过 fuzzy.Detail.Accept 质量门槛（连续子串、缩写、长连续段或紧凑跨度），
+// 注释命中只认连续子串——杜绝「An IDE for Go and Web」这类描述靠零散子序列
+// 把名称里根本没有查询词的应用挤进结果。
+// 预计算字段就绪时走长度 + 字符位图预筛与 MatchLowerDetail；lowerName 为零值
+// （手工构造）时退化为 fuzzy.MatchDetail（parity 由 fuzzy.TestMatchDetailParity
+// 与 TestSearchPreparedParity 保证）。
+func (a App) match(m fuzzy.Matcher, qlen int, qmask uint64, query string) (tier, shape, score int, ok bool) {
+	if qlen == 0 {
+		return tierName, shapeLoose, 0, true // 空查询匹配一切（既有语义）
+	}
+	var nd fuzzy.Detail
+	var nok bool
 	if a.lowerName == "" {
-		ns, nok := fuzzy.Match(query, a.Name)
-		if cs, cok := fuzzy.Match(query, a.Comment); cok && cs > ns {
-			return cs, true
-		}
-		return ns, nok
+		nd, nok = fuzzy.MatchDetail(query, a.Name)
+	} else {
+		nd, nok = matchPreparedDetail(m, qlen, qmask, a.lowerName, a.boundName, a.charsName)
 	}
-	ns, nok := matchPrepared(m, qlen, qmask, a.lowerName, a.boundName, a.charsName)
-	if cs, cok := matchPrepared(m, qlen, qmask, a.lowerComment, a.boundComment, a.charsComment); cok && cs > ns {
-		return cs, true
+	if nok && nd.Accept(qlen) {
+		return tierName, nd.Rank(), nd.Score, true
 	}
-	return ns, nok
+	var cd fuzzy.Detail
+	var cok bool
+	if a.lowerName == "" {
+		cd, cok = fuzzy.MatchDetail(query, a.Comment)
+	} else {
+		cd, cok = matchPreparedDetail(m, qlen, qmask, a.lowerComment, a.boundComment, a.charsComment)
+	}
+	if cok && cd.Substring {
+		return tierComment, cd.Rank(), cd.Score, true
+	}
+	return 0, 0, 0, false
 }
 
-// matchPrepared 先做长度与字符存在位图预筛，再执行 MatchLower；预筛无假阴性，
-// 打分语义与 fuzzy.Match 一致。
-func matchPrepared(m fuzzy.Matcher, qlen int, qmask uint64, lower string, bound, chars uint64) (int, bool) {
+// matchPreparedDetail 先做长度与字符存在位图预筛，再执行 MatchLowerDetail；预筛无假阴性，
+// 判定与打分语义同 fuzzy.MatchDetail。
+func matchPreparedDetail(m fuzzy.Matcher, qlen int, qmask uint64, lower string, bound, chars uint64) (fuzzy.Detail, bool) {
 	if len(lower) < qlen || qmask&^chars != 0 {
-		return 0, false
+		return fuzzy.Detail{}, false
 	}
-	return m.MatchLower(lower, bound)
+	return m.MatchLowerDetail(lower, bound)
 }
 
 // Launch 通过 `gio launch <ID>` 启动应用。
@@ -143,10 +179,12 @@ func Launch(a App) error {
 	return exec.Command("gio", "launch", a.ID).Run()
 }
 
-// scoredApp 携带匹配得分用于排序。
+// scoredApp 携带匹配得分、命中层级与形态优先级用于排序。
 type scoredApp struct {
 	app   App
 	score int
+	tier  int
+	shape int
 }
 
 // take 取前 limit 个应用。

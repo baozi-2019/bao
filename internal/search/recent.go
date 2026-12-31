@@ -18,6 +18,7 @@ type xbelBookmark struct {
 
 // Recent 解析 GTK 最近使用列表（$HOME/.local/share/recently-used.xbel），
 // 返回基名命中 query 的条目，按修改时间新→旧排序、至多 limit 个。
+// 命中需通过 fuzzy.Detail.Accept 质量门槛（与 Files/Cache.Filter 同一套）。
 // 读取/解析失败或无命中均返回 nil；路径存在性不校验（结果仅供置顶提示）。
 func Recent(home, query string, limit int) []Result {
 	if limit <= 0 || query == "" {
@@ -44,8 +45,8 @@ func Recent(home, query string, limit int) []Result {
 		if len(lower) < qlen || m.Mask()&^fuzzy.CharMask(lower) != 0 {
 			continue
 		}
-		if score, ok := m.MatchLower(lower, fuzzy.BoundaryBitmap(name)); ok {
-			r := Result{Path: p, Name: name, Score: score}
+		if det, ok := m.MatchLowerDetail(lower, fuzzy.BoundaryBitmap(name)); ok && det.Accept(qlen) {
+			r := Result{Path: p, Name: name, Score: det.Score, shape: uint8(det.Rank())}
 			hits = append(hits, hit{Result: r, stamp: b.Modified})
 		}
 	}
